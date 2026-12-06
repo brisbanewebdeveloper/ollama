@@ -127,15 +127,22 @@ COPY --from=llama-server-cuda_v12 dist/lib/ollama /lib/ollama/
 FROM cuda-13-deps AS llama-server-cuda_v13
 # Cap concurrent CUDA compilers; Ninja's load limit alone does not cap jobs.
 ARG CUDA13_BUILD_JOBS=2
+ARG CUDA13_BUILD_PROFILE=cuda-13
 COPY LLAMA_CPP_VERSION .
 COPY llama/server llama/server
 COPY llama/compat llama/compat
 COPY cmake/apply-git-patches.cmake cmake/
 RUN --mount=type=cache,target=/root/.ccache \
+    cuda_architectures="75-virtual;80-virtual;86-virtual;89-virtual;90-virtual;90a-virtual;100-virtual;103-virtual;110-virtual"; \
+    set --; \
+    if [ "${CUDA13_BUILD_PROFILE}" = rtx4090 ]; then \
+        cuda_architectures=89-virtual; \
+        set -- --target ggml-cuda; \
+    fi; \
     cmake -S llama/server --preset llama_cuda_v13_linux \
         "-DCMAKE_CUDA_FLAGS=-t 1" \
-        "-DCMAKE_CUDA_ARCHITECTURES=75-virtual;80-virtual;86-virtual;89-virtual;90-virtual;90a-virtual;100-virtual;103-virtual;110-virtual" \
-        && cmake --build build/llama-server-cuda_v13 --parallel "${CUDA13_BUILD_JOBS}" -- -l $(nproc) \
+        "-DCMAKE_CUDA_ARCHITECTURES=${cuda_architectures}" \
+        && cmake --build build/llama-server-cuda_v13 --parallel "${CUDA13_BUILD_JOBS}" "$@" -- -l $(nproc) \
         && cmake --install build/llama-server-cuda_v13 --component llama-server --strip
 
 FROM scratch AS publish-llama-server-cuda_v13
