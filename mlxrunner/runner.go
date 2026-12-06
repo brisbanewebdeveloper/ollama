@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -104,7 +105,8 @@ type queuedRequest interface {
 
 type Runner struct {
 	parallel         int
-	fullContextBytes int64 // Estimated per-client storage at the model context limit.
+	parallelContext  int
+	fullContextBytes int64 // Estimated per-client storage at the projected context size.
 	Model            model.Model
 	weights          *mlx.Scope
 	Tokenizer        *tokenizer.Tokenizer
@@ -118,7 +120,10 @@ type Runner struct {
 	grammarEngine *grammarEngine
 	// spec is the speculative-decoding subsystem. Nil when the model ships no
 	// draft head.
-	spec *speculation
+	spec             *speculation
+	checkpoints      *runnerCheckpoints
+	cacheLayout      cacheLayout
+	restoreAllLayers bool
 
 	// Last retention observation for new slots; accessed on the MLX worker.
 	snapshotLimitBytes int64
@@ -135,6 +140,9 @@ func (r *Runner) Load(modelName string) error {
 	r.weights.Attach(weights...)
 	configureWiredMemory()
 	r.configureParallelism()
+	if r.cache != nil {
+		r.checkpoints.open(r.cache)
+	}
 	return nil
 }
 
@@ -204,6 +212,10 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		}
 
 		r.Model = m
+		r.checkpoints = newRunnerCheckpoints(root.Manifest)
+		if r.checkpoints != nil {
+			r.checkpoints.layout = r.cacheLayout
+		}
 		mlx.EnableCompile()
 		// Speech-only models have no tokenizer; models that also chat need
 		// the text pipeline.
@@ -227,7 +239,7 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
 		var capacity int
 		if r.parallel <= 0 && mlx.MetalIsAvailable() {
-			capacity = r.contextLength
+			capacity = parallelContextLength(r.contextLength, r.parallelContext)
 		}
 		width, fullContextBytes := modelShapes(m, draftModel, capacity)
 		r.fullContextBytes = fullContextBytes
@@ -239,6 +251,8 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 }
 
 func (r *Runner) Close() {
+	r.checkpoints.close()
+	r.checkpoints = nil
 	r.cache.close()
 	r.cache = nil
 	if r.grammarEngine != nil {
@@ -259,7 +273,7 @@ func newDraftCaches(draft model.DraftModel) []cache.Cache {
 
 // modelShapes inspects the existing one-token load graph without evaluating it.
 // Cache dimensions come from the same forward used for inference, including the
-// drafter. Budget the actual model limit: num_ctx is only a soft limit in MLX.
+// drafter, at the projected context size.
 func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, fullContextBytes int64) {
 	mlx.Scoped(func() {
 		caches := m.NewCaches()
@@ -433,15 +447,50 @@ func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[str
 	return allTensors, nil
 }
 
-func (r *Runner) Run(host, port string, mux http.Handler) error {
-	g, ctx := errgroup.WithContext(context.Background())
+func (r *Runner) Run(ctx context.Context, stop <-chan struct{}, host, port string, mux http.Handler) error {
+	// A process stop is a scheduler input, not an asynchronous cancellation of
+	// the current forward. Once the scheduler accepts it at a round boundary,
+	// errgroup cancels HTTP handlers and the rest of runner teardown together.
+	g, ctx := errgroup.WithContext(ctx)
+	var handlers sync.RWMutex // keeps model state alive until admitted handlers finish
+	server := &http.Server{
+		Addr: net.JoinHostPort(host, port),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			handlers.RLock()
+			defer handlers.RUnlock()
+			if ctx.Err() != nil {
+				http.Error(w, "runner is shutting down", http.StatusServiceUnavailable)
+				return
+			}
+			mux.ServeHTTP(w, req)
+		}),
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
 
-	g.Go(func() error { return r.runBatchRequests(ctx) })
+	g.Go(func() error { return r.runBatchRequests(ctx, stop) })
 
 	g.Go(func() error {
 		slog.Info("Starting HTTP server", "host", host, "port", port)
-		return http.ListenAndServe(net.JoinHostPort(host, port), mux)
+		err := server.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
 	})
-
-	return g.Wait()
+	g.Go(func() error {
+		<-ctx.Done()
+		slog.Info("stopping MLX runner")
+		// Cancel stalled body reads as well as inference. Close alone does not
+		// wait for handlers; preparation can still hold model/grammar state.
+		err := server.Close()
+		handlers.Lock()
+		defer handlers.Unlock()
+		slog.Debug("MLX request handlers stopped")
+		return err
+	})
+	err := g.Wait()
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }

@@ -58,6 +58,11 @@ type speculation struct {
 	// request's session comes from drafter.open.
 	drafter drafter
 
+	// confidenceCut reports whether the target asked for the fixed-depth
+	// draft policy's confidence cut (a target whose AdaptiveDraftDepth is
+	// false: every verify row costs more than the draft it rejects).
+	confidenceCut bool
+
 	// depth selects each request's draft length and owns the cost/acceptance
 	// models and probe cadence it learns across requests.
 	depth *depthController
@@ -83,8 +88,19 @@ func newSpeculation(r *Runner, slotID int, draft model.DraftModel, targets, draf
 	s := &speculation{r: r, slotID: slotID, draft: draft, targets: targets, draftKV: draftKV, depth: newDepthController()}
 	if bd, ok := draft.(model.BlockDraft); ok {
 		s.drafter = newDFlashDrafter(s, bd)
+		if selector, ok := bd.(interface {
+			model.BlockSelector
+			AdaptiveDraftDepth() bool
+		}); ok {
+			if selector.AdaptiveDraftDepth() {
+				s.depth = newBlockDepthController()
+			}
+		}
 	} else {
 		s.drafter = newMTPDrafter(s)
+	}
+	if t, ok := r.Model.(interface{ AdaptiveDraftDepth() bool }); ok && !t.AdaptiveDraftDepth() {
+		s.confidenceCut = true
 	}
 	s.depth.drafterLimit = s.drafter.draftLimit()
 	return s
@@ -100,9 +116,11 @@ type speculationSession struct {
 	limit   int   // current draft length
 	layout  []any // the request's per-row layout state, stamped on every target forward
 	stats   specStats
+	depth   *depthController
 
 	// fixedDepth holds limit for the whole request, bypassing the depth controller.
-	fixedDepth bool
+	fixedDepth         bool
+	failedVerification bool
 
 	// Cost sampling: each round's wall time (start to next start, spanning the
 	// next emit's sync) is attributed to its draft depth only when the depth
@@ -120,17 +138,20 @@ func (s *speculation) open(request request, layout []any) *speculationSession {
 	}
 	d := s.drafter.open(layout)
 
-	// Logprobs are not yet supported, so a logprobs request keeps a speculationSession
-	// only to maintain a draft cache in lockstep (permanently parked).
+	// Logprobs and document requests keep a parked session so draft caches
+	// remain level with the target without proposing tokens.
 	opts := request.SamplerOpts
-	enabled := !opts.Logprobs && opts.TopLogprobs == 0
+	enabled := !request.JSONDocument && !opts.Logprobs && opts.TopLogprobs == 0
 
-	spec := &speculationSession{spec: s, drafter: d, layout: layout, enabled: enabled, prevDrafts: -1, roundDrafts: -1}
+	spec := &speculationSession{spec: s, drafter: d, layout: layout, enabled: enabled, depth: s.depth, prevDrafts: -1, roundDrafts: -1}
 	if enabled {
-		spec.limit = s.depth.scheduled
-		if _, ok := s.draft.(model.BlockSelector); ok {
+		if s.depth.block {
+			spec.depth = s.depth.forBlock()
+		} else if _, ok := s.draft.(model.BlockSelector); ok {
 			spec.limit, spec.fixedDepth = dflash2Depth, true
+			return spec
 		}
+		spec.limit = spec.depth.scheduled
 	}
 	return spec
 }
@@ -146,7 +167,7 @@ func (s *speculationSession) beginRound() {
 	now := time.Now()
 	if !s.lastRoundStart.IsZero() && s.roundDrafts >= 0 {
 		if s.roundDrafts == s.prevDrafts {
-			s.spec.depth.cost.observe(s.roundDrafts, now.Sub(s.lastRoundStart))
+			s.depth.cost.observe(s.roundDrafts, now.Sub(s.lastRoundStart))
 		}
 		s.prevDrafts = s.roundDrafts
 	}
@@ -167,9 +188,9 @@ func (s *speculationSession) endRound(drafted, accepted, observed int) {
 		return
 	}
 	if observed > 0 {
-		s.spec.depth.acc.observe(observed, accepted)
+		s.depth.acc.observe(observed, accepted)
 	}
-	s.limit = s.spec.depth.next()
+	s.limit = s.depth.next()
 }
 
 func (s *speculationSession) recordRound(drafted, accepted int) {
@@ -219,9 +240,8 @@ type speculativeDecoder struct {
 	scope    *mlx.Scope // holds current across rounds
 }
 
-// decoder returns the decoder for this engine's session. A speculationSession that
-// cannot draft (logprobs) has no depth controller and permanently parks,
-// running the inner pipelined decoder whose reports keep the draft KV level.
+// A logprobs session keeps its draft cache current using the pipelined decoder.
+// Only sessions that can draft observe acceptance or train the depth controller.
 func (s *speculationSession) decoder(seed *mlx.Array, position int, grammar *grammar) *speculativeDecoder {
 	current := sampler.Result{Token: seed}
 	scope := mlx.NewScope()
@@ -248,7 +268,14 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 			// land that extra token within it rather than overshooting. At
 			// remaining 1 the cap is 0 and the last token decodes plainly.
 			candidates = s.drafter.propose(st.current.Token, min(s.limit, remaining-1))
-			mlx.AsyncEval(candidates.Arrays()...)
+			if s.fixedDepth && s.spec.confidenceCut {
+				// The fixed-depth block drafter's confidence cut: verification
+				// rows cost more than the drafts they reject.
+				candidates = cutCandidates(candidates)
+			}
+			if candidates != nil {
+				mlx.AsyncEval(candidates.Arrays()...)
+			}
 		}
 		var accepted, observed int
 		var err error
@@ -353,13 +380,21 @@ func (st *speculativeDecoder) close() {
 type draftCandidates struct {
 	tokens *mlx.Array
 	dist   sampler.Distribution
+	// confidence is the drafter's own probabilities over dist.IDs when the
+	// proposal says nothing about them: a greedy proposal is a point mass.
+	// The confidence cut reads it in place of dist.Probs.
+	confidence *mlx.Array
 }
 
 func (c *draftCandidates) Arrays() []*mlx.Array {
 	if c == nil {
 		return nil
 	}
-	return append([]*mlx.Array{c.tokens}, c.dist.Arrays()...)
+	arrays := append([]*mlx.Array{c.tokens}, c.dist.Arrays()...)
+	if c.confidence != nil {
+		arrays = append(arrays, c.confidence)
+	}
+	return arrays
 }
 
 // scheduleSpeculation schedules per-token snapshots at offsets
@@ -482,6 +517,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	defer func() {
 		for i, round := range rounds {
 			if !committed[i] {
+				round.s.failedVerification = true
 				commitSpeculation(round.s.spec.targets, 0, draftCount, int(offsets[i])+1)
 			}
 		}
@@ -500,7 +536,12 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			InputIDs: mlx.Concatenate(ids, 0), SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout,
 		}, layers)
 		auxHiddenSeq = aux
-		logits := r.Model.Unembed(hidden)
+		constrained, slots := false, make([]int, len(rounds))
+		for i, round := range rounds {
+			constrained = constrained || round.grammar.constraining()
+			slots[i] = round.s.spec.slotID
+		}
+		logits := r.shortListUnembed(hidden, constrained, slots...)
 		arrays := []*mlx.Array{aux}
 		for i, round := range rounds {
 			v := &verified[i]
