@@ -71,7 +71,26 @@ else
         fi
     done
 
-    git checkout "$source_branch" -- && git pull && git checkout "$target_branch" -- || exit $?
+    if [[ "$source_branch" == main && "$target_branch" == custom ]]; then
+        upstream_main=https://github.com/ollama/ollama.git
+        if ! git fetch --no-tags "$upstream_main" refs/heads/main; then
+            printf '%s\n' 'Failed to fetch upstream main.' >&2
+            exit 1
+        fi
+        upstream_commit=$(git rev-parse --verify 'FETCH_HEAD^{commit}') || exit $?
+
+        # Check before switching branches: local main may contain commits that
+        # upstream does not, even when a later ff-only merge looks up to date.
+        if ! git merge-base --is-ancestor refs/heads/main "$upstream_commit"; then
+            printf '%s\n' 'Local main is ahead of or has diverged from upstream main; refusing to sync.' >&2
+            exit 1
+        fi
+
+        git switch main && git merge --ff-only "$upstream_commit" &&
+            git switch custom || exit $?
+    else
+        git checkout "$source_branch" -- && git pull && git checkout "$target_branch" -- || exit $?
+    fi
 
     if git merge -- "$source_branch"; then
         exit 0
