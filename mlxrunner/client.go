@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
@@ -75,11 +76,11 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 	if err != nil {
 		return nil, err
 	}
-	var tensorBytes int64
-	for _, layer := range modelManifest.TensorLayers() {
-		tensorBytes += layer.Size
+	tensorBytes, err := modelGPUBytes(modelManifest)
+	if err != nil {
+		return nil, err
 	}
-	c.memory.Store(uint64(tensorBytes))
+	c.memory.Store(tensorBytes)
 
 	return c, nil
 }
@@ -123,6 +124,7 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 
 type CompletionRequest struct {
 	Prompt       string
+	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
 	Media        []llm.MediaData
 	Format       json.RawMessage
 	Options      api.Options
@@ -205,7 +207,10 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 				elements = append(elements, `{"type":"optional","content":`+thought+`}`)
 			}
 		}
-		format = grammarSequence(append(elements, grammarLiteral(frames.ContentOpen), format)...)
+		if frames.ContentOpen != "" {
+			elements = append(elements, grammarLiteral(frames.ContentOpen))
+		}
+		format = grammarSequence(append(elements, format)...)
 	} else if len(req.ThinkingClose) > 0 {
 		excludes := make([]string, len(req.ThinkingClose))
 		closings := make([]string, len(req.ThinkingClose))
@@ -245,6 +250,7 @@ func jsonString(s string) string {
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
 		Prompt:       req.Prompt,
+		Segments:     req.Segments,
 		Media:        req.Media,
 		Format:       requestGrammar(req),
 		Logprobs:     req.Logprobs,
@@ -285,7 +291,8 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	for scanner.Scan() {
 		var raw CompletionResponse
 		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
-			slog.Debug("mlx response parse error", "error", err, "line", string(scanner.Bytes()))
+			slog.Debug("mlx response parse error", "error", err)
+			logutil.Trace("mlx response parse error", "line", string(scanner.Bytes()))
 			continue
 		}
 
@@ -311,13 +318,16 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := scanner.Err(); err != nil {
 		if errMsg := c.status.LastError(); errMsg != "" {
 			return fmt.Errorf("mlx runner failed: %s", errMsg)
 		}
 		return err
 	}
-	return nil
+	return fmt.Errorf("mlx runner stream ended without a final response: %w", io.ErrUnexpectedEOF)
 }
 
 func (c *Client) Chat(ctx context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
@@ -505,6 +515,15 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		}
 	}
 
+	// Cache JIT-compiled custom CUDA kernels on disk so later runner processes
+	// skip recompiling them. MLX reads this through its config layer, which
+	// consults the environment, so the runner subprocess must carry it.
+	if runtime.GOOS != "darwin" {
+		if _, ok := os.LookupEnv("MLX_CUDA_CACHE_CUSTOM_KERNELS"); !ok {
+			setEnv(cmd, "MLX_CUDA_CACHE_CUSTOM_KERNELS", "1")
+		}
+	}
+
 	// Set library path environment variable for MLX libraries
 	// Linux: LD_LIBRARY_PATH, Windows: PATH
 	var libPathEnvVar string
@@ -651,14 +670,35 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// tokenizeRequest is a segmented /v1/tokenize body.
+type tokenizeRequest struct {
+	Prompt   string
+	Segments []llm.PromptSegment
+}
+
 // Tokenize implements llm.LlamaServer.
 func (c *Client) Tokenize(ctx context.Context, content string) ([]int, error) {
-	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/tokenize", c.port)
-	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, strings.NewReader(content))
+	return c.tokenize(ctx, "text/plain", strings.NewReader(content))
+}
+
+// TokenizeSegments implements llm.SegmentTokenizer.
+func (c *Client) TokenizeSegments(ctx context.Context, prompt string, segments []llm.PromptSegment) ([]int, error) {
+	body, err := json.Marshal(tokenizeRequest{Prompt: prompt, Segments: segments})
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "text/plain")
+	return c.tokenize(ctx, "application/json", bytes.NewReader(body))
+}
+
+var _ llm.SegmentTokenizer = (*Client)(nil)
+
+func (c *Client) tokenize(ctx context.Context, contentType string, body io.Reader) ([]int, error) {
+	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/tokenize", c.port)
+	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
 
 	resp, err := c.client.Do(req)
 	if err != nil {
