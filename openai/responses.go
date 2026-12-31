@@ -1382,6 +1382,11 @@ func intValue(v *int) int {
 // caller that knows the model's resolved sampling defaults sets them on the
 // request so the response reports what ran.
 func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse, request ResponsesRequest) ResponsesResponse {
+	status, incomplete := responsesCompletionStatus(chatResponse.DoneReason)
+	var completedAt *int64
+	if incomplete == nil {
+		completedAt = new(time.Now().Unix())
+	}
 	var output []ResponsesOutputItem
 
 	// Add reasoning item if thinking is present
@@ -1401,10 +1406,15 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 
 	// Preserve an empty assistant message when there is no text or tool call.
 	if chatResponse.Message.Content != "" || len(chatResponse.Message.ToolCalls) == 0 {
+		messageStatus := status
+		if len(chatResponse.Message.ToolCalls) > 0 {
+			// A tool call closes the preceding message before the response ends.
+			messageStatus = "completed"
+		}
 		output = append(output, ResponsesOutputItem{
 			ID:     itemID,
 			Type:   "message",
-			Status: "completed",
+			Status: messageStatus,
 			Role:   "assistant",
 			Content: []ResponsesOutputContent{
 				{
@@ -1460,9 +1470,9 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 		ID:                 responseID,
 		Object:             "response",
 		CreatedAt:          chatResponse.CreatedAt.Unix(),
-		CompletedAt:        nil, // Set by middleware when writing final response
-		Status:             "completed",
-		IncompleteDetails:  nil, // Only populated if response incomplete
+		CompletedAt:        completedAt,
+		Status:             status,
+		IncompleteDetails:  incomplete,
 		Model:              model,
 		PreviousResponseID: nil, // Not supported
 		Instructions:       instructions,
@@ -1498,6 +1508,13 @@ func ToResponse(model, responseID, itemID string, chatResponse api.ChatResponse,
 	}
 }
 
+func responsesCompletionStatus(doneReason string) (string, *ResponsesIncompleteDetails) {
+	if doneReason == "length" {
+		return "incomplete", &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+	}
+	return "completed", nil
+}
+
 // Streaming events: <https://platform.openai.com/docs/api-reference/responses-streaming>
 
 // ResponsesStreamEvent represents a single Server-Sent Event for the Responses API.
@@ -1508,7 +1525,7 @@ type ResponsesStreamEvent struct {
 
 // ResponsesStreamConverter converts api.ChatResponse objects to Responses API
 // streaming events. It maintains state across multiple calls to handle the
-// streaming event sequence correctly.
+// streaming event sequence correctly. Do not copy it after the first use.
 type ResponsesStreamConverter struct {
 	// Configuration (immutable after creation)
 	responseID string
@@ -1522,12 +1539,12 @@ type ResponsesStreamConverter struct {
 	outputIndex     int
 	contentIndex    int
 	contentStarted  bool
-	accumulatedText string
+	accumulatedText strings.Builder
 	sequenceNumber  int
 	terminated      bool
 
 	// Reasoning/thinking state
-	accumulatedThinking string
+	accumulatedThinking strings.Builder
 	reasoningItemID     string
 	reasoningStarted    bool
 
@@ -1729,7 +1746,7 @@ func (c *ResponsesStreamConverter) processThinking(thinking string) []ResponsesS
 	}
 
 	// Accumulate thinking
-	c.accumulatedThinking += thinking
+	c.accumulatedThinking.WriteString(thinking)
 
 	// Emit delta
 	events = append(events, c.newEvent("response.reasoning_summary_text.delta", map[string]any{
@@ -1753,7 +1770,7 @@ func (c *ResponsesStreamConverter) finishReasoning() []ResponsesStreamEvent {
 	}
 
 	itemID := c.reasoningItemID
-	thinking := c.accumulatedThinking
+	thinking := c.accumulatedThinking.String()
 	outputIndex := c.outputIndex
 	item := map[string]any{
 		"id":                itemID,
@@ -1762,7 +1779,7 @@ func (c *ResponsesStreamConverter) finishReasoning() []ResponsesStreamEvent {
 		"encrypted_content": thinking,
 	}
 	c.completedItems = append(c.completedItems, item)
-	c.accumulatedThinking = ""
+	c.accumulatedThinking.Reset()
 	c.reasoningItemID = ""
 	c.reasoningStarted = false
 	c.outputIndex++
@@ -1946,7 +1963,7 @@ func (c *ResponsesStreamConverter) ResponseFailed(details map[string]any) []Resp
 		}))
 		c.webSearchCall = nil
 	}
-	output := c.buildFinalOutput()
+	output := c.buildFinalOutput("incomplete")
 	response := c.buildResponseObject("failed", output, nil)
 	for key, value := range details {
 		response[key] = value
@@ -1979,8 +1996,8 @@ func (c *ResponsesStreamConverter) finishMessageItem(status string) []ResponsesS
 	}
 
 	c.contentStarted = false
-	text := c.accumulatedText
-	c.accumulatedText = ""
+	text := c.accumulatedText.String()
+	c.accumulatedText.Reset()
 	c.contentIndex = 0
 
 	itemID := c.itemID
@@ -2070,7 +2087,7 @@ func (c *ResponsesStreamConverter) processTextContent(content string) []Response
 	}
 
 	// Accumulate text
-	c.accumulatedText += content
+	c.accumulatedText.WriteString(content)
 
 	// Emit content delta
 	events = append(events, c.newEvent("response.output_text.delta", map[string]any{
@@ -2084,18 +2101,18 @@ func (c *ResponsesStreamConverter) processTextContent(content string) []Response
 	return events
 }
 
-func (c *ResponsesStreamConverter) buildFinalOutput() []any {
+func (c *ResponsesStreamConverter) buildFinalOutput(status string) []any {
 	output := append([]any{}, c.completedItems...)
 	if c.contentStarted {
 		// Add message item if we had text content
 		output = append(output, map[string]any{
 			"id":     c.itemID,
 			"type":   "message",
-			"status": "completed",
+			"status": status,
 			"role":   "assistant",
 			"content": []map[string]any{{
 				"type":        "output_text",
-				"text":        c.accumulatedText,
+				"text":        c.accumulatedText.String(),
 				"annotations": []any{},
 				"logprobs":    []any{},
 			}},
@@ -2106,18 +2123,20 @@ func (c *ResponsesStreamConverter) buildFinalOutput() []any {
 }
 
 func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []ResponsesStreamEvent {
+	status, incomplete := responsesCompletionStatus(r.DoneReason)
 	var events []ResponsesStreamEvent
 
 	// Finish reasoning if not done
 	events = append(events, c.finishReasoning()...)
 
 	if c.contentStarted {
+		text := c.accumulatedText.String()
 		// response.output_text.done
 		events = append(events, c.newEvent("response.output_text.done", map[string]any{
 			"item_id":       c.itemID,
 			"output_index":  c.outputIndex,
 			"content_index": 0,
-			"text":          c.accumulatedText,
+			"text":          text,
 			"logprobs":      []any{},
 		}))
 
@@ -2128,7 +2147,7 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 			"content_index": 0,
 			"part": map[string]any{
 				"type":        "output_text",
-				"text":        c.accumulatedText,
+				"text":        text,
 				"annotations": []any{},
 				"logprobs":    []any{},
 			},
@@ -2140,11 +2159,11 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 			"item": map[string]any{
 				"id":     c.itemID,
 				"type":   "message",
-				"status": "completed",
+				"status": status,
 				"role":   "assistant",
 				"content": []map[string]any{{
 					"type":        "output_text",
-					"text":        c.accumulatedText,
+					"text":        text,
 					"annotations": []any{},
 					"logprobs":    []any{},
 				}},
@@ -2152,7 +2171,6 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 		}))
 	}
 
-	// response.completed
 	usage := map[string]any{
 		"input_tokens":  r.PromptEvalCount,
 		"output_tokens": r.EvalCount,
@@ -2164,9 +2182,13 @@ func (c *ResponsesStreamConverter) processCompletion(r api.ChatResponse) []Respo
 			"reasoning_tokens": 0,
 		},
 	}
-	response := c.buildResponseObject("completed", c.buildFinalOutput(), usage)
-	response["completed_at"] = time.Now().Unix()
-	events = append(events, c.newEvent("response.completed", map[string]any{
+	response := c.buildResponseObject(status, c.buildFinalOutput(status), usage)
+	if incomplete == nil {
+		response["completed_at"] = time.Now().Unix()
+	} else {
+		response["incomplete_details"] = incomplete
+	}
+	events = append(events, c.newEvent("response."+status, map[string]any{
 		"response": response,
 	}))
 

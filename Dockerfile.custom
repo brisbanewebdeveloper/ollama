@@ -125,6 +125,7 @@ FROM scratch AS publish-llama-server-cuda_v12
 COPY --from=llama-server-cuda_v12 dist/lib/ollama /lib/ollama/
 
 FROM cuda-13-deps AS llama-server-cuda_v13
+ARG TARGETARCH
 # Cap concurrent CUDA compilers; Ninja's load limit alone does not cap jobs.
 ARG CUDA13_BUILD_JOBS=2
 ARG CUDA13_BUILD_PROFILE=cuda-13
@@ -139,7 +140,7 @@ RUN --mount=type=cache,target=/root/.ccache \
         cuda_architectures=89-virtual; \
         set -- --target ggml-cuda; \
     fi; \
-    cmake -S llama/server --preset llama_cuda_v13_linux \
+    cmake -S llama/server --preset "llama_cuda_v13_linux_${TARGETARCH}" \
         "-DCMAKE_CUDA_FLAGS=-t 1" \
         "-DCMAKE_CUDA_ARCHITECTURES=${cuda_architectures}" \
         && cmake --build build/llama-server-cuda_v13 --parallel "${CUDA13_BUILD_JOBS}" "$@" -- -l $(nproc) \
